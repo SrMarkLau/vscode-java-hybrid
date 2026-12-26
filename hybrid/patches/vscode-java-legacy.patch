@@ -1,0 +1,21 @@
+diff --git a/src/plugin.ts b/src/plugin.ts
+index d35dcda..90bd6e7 100644
+--- a/src/plugin.ts
++++ b/src/plugin.ts
+@@ -2,6 +2,7 @@
+ 
+ import * as vscode from 'vscode';
+ import * as path from 'path';
++import { resolveHybridExtensions } from './hybrid/bundleResolver';
+ import { Commands } from './commands';
+ import { extensions } from 'vscode';
+ 
+@@ -54,7 +55,7 @@ export function collectJavaExtensions(extensions: readonly vscode.Extension<any>
+ 		for (const extension of extensions) {
+ 			const contributesSection = extension.packageJSON['contributes'];
+ 			if (contributesSection) {
+-				const javaExtensions = contributesSection['javaExtensions'];
++				const javaExtensions = resolveHybridExtensions(extension.id, contributesSection['javaExtensions'], path.resolve(__dirname, '../../backends'));
+ 				if (Array.isArray(javaExtensions) && javaExtensions.length) {
+ 					for (const javaExtensionPath of javaExtensions) {
+ 						result.push(path.resolve(extension.extensionPath, javaExtensionPath));

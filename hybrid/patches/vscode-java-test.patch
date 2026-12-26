@@ -1,0 +1,153 @@
+diff --git a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/launchers/JUnitLaunchConfigurationDelegate.java b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/launchers/JUnitLaunchConfigurationDelegate.java
+index c0711c5..b8811cd 100644
+--- a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/launchers/JUnitLaunchConfigurationDelegate.java
++++ b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/launchers/JUnitLaunchConfigurationDelegate.java
+@@ -20,7 +20,9 @@ import com.microsoft.java.test.plugin.util.TestSearchUtils;
+ 
+ import org.apache.commons.lang3.StringUtils;
+ import org.eclipse.core.runtime.CoreException;
++import org.eclipse.core.runtime.FileLocator;
+ import org.eclipse.core.runtime.IProgressMonitor;
++import org.osgi.framework.FrameworkUtil;
+ import org.eclipse.core.runtime.IStatus;
+ import org.eclipse.core.runtime.NullProgressMonitor;
+ import org.eclipse.core.runtime.Status;
+@@ -109,7 +111,7 @@ public class JUnitLaunchConfigurationDelegate extends org.eclipse.jdt.junit.laun
+             launchArguments.workingDirectory = config.getWorkingDirectory();
+             launchArguments.mainClass = config.getClassToLaunch();
+             launchArguments.projectName = javaProject.getProject().getName();
+-            launchArguments.classpath = config.getClassPath();
++            launchArguments.classpath = runnerClasspath(javaProject, config.getClassPath());
+             launchArguments.modulepath = config.getModulepath();
+             launchArguments.vmArguments = getVmArguments(config);
+             launchArguments.programArguments = parseParameters(config.getProgramArguments());
+@@ -123,6 +125,25 @@ public class JUnitLaunchConfigurationDelegate extends org.eclipse.jdt.junit.laun
+         }
+     }
+ 
++    private String[] runnerClasspath(IJavaProject project, String[] original) {
++        // The Eclipse remote runner in the Microsoft distribution requires JVM 8.
++        // Only the launched JVM needs the compatibility runner, never the server.
++        if (args.testKind != TestKind.JUnit
++                || !JavaCore.VERSION_1_7.equals(project.getOption(JavaCore.COMPILER_COMPLIANCE, true))) {
++            return original;
++        }
++        File plugin = FileLocator.getBundleFileLocation(FrameworkUtil.getBundle(getClass()))
++                .orElseThrow(() -> new IllegalStateException("Cannot locate test bundle"));
++        File runner = new File(plugin.getParentFile(), "hybrid-junit7.jar");
++        if (!runner.isFile()) {
++            throw new IllegalStateException("Missing Java 7 remote runner");
++        }
++        List<String> entries = new ArrayList<>();
++        entries.add(runner.getAbsolutePath());
++        entries.addAll(Arrays.asList(original));
++        return entries.toArray(new String[0]);
++    }
++
+     private String[] getVmArguments(VMRunnerConfiguration config) {
+         final List<String> vmArgs = new ArrayList<>();
+         vmArgs.addAll(Arrays.asList(config.getVMArguments()));
+diff --git a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/provider/TestKindProvider.java b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/provider/TestKindProvider.java
+index fed66c2..fbdb6ef 100644
+--- a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/provider/TestKindProvider.java
++++ b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/provider/TestKindProvider.java
+@@ -18,15 +18,40 @@ import org.eclipse.jdt.core.IJavaProject;
+ import org.eclipse.jdt.core.JavaModelException;
+ import org.eclipse.jdt.internal.junit.util.CoreTestSearchEngine;
+ 
+-import java.util.HashMap;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.LinkedList;
+ import java.util.List;
+ import java.util.Map;
+ 
+ public class TestKindProvider {
+-    private static Map<IJavaProject, List<TestKind>> map = new HashMap<>();
++    private static final Map<IJavaProject, List<TestKind>> map = new ConcurrentHashMap<>();
+     private static final String JUNIT4_TEST = "org.junit.Test";
+-    private static final String JUNIT5_TEST = "org.junit.jupiter.api.Test";
++    // Older JDT bundles provide JUnit 4 and 5 only. Look up the optional
++    // public method once per bundle load, without linking to it on old JDT.
++    private static final Method JUNIT6_CHECK = junit6Check();
++
++    private static Method junit6Check() {
++        try {
++            return CoreTestSearchEngine.class.getMethod("hasJUnit6TestAnnotation", IJavaProject.class);
++        } catch (NoSuchMethodException absent) {
++            return null;
++        }
++    }
++
++    private static boolean hasJUnit6(IJavaProject project) {
++        if (JUNIT6_CHECK == null) {
++            return false;
++        }
++        try {
++            return Boolean.TRUE.equals(JUNIT6_CHECK.invoke(null, project));
++        } catch (IllegalAccessException | InvocationTargetException e) {
++            JUnitPlugin.logException("JUnit 6 discovery failed", e);
++            return false;
++        }
++    }
++
+     private static final String TESTNG_TEST = "org.testng.annotations.Test";
+ 
+     public static void updateTestKinds(IJavaProject javaProject) {
+@@ -46,7 +71,7 @@ public class TestKindProvider {
+         final List<TestKind> result = new LinkedList<>();
+         try {
+             // Check for JUnit 6 first using Eclipse JDT's built-in detection
+-            if (CoreTestSearchEngine.hasJUnit6TestAnnotation(javaProject)) {
++            if (hasJUnit6(javaProject)) {
+                 result.add(TestKind.JUnit6);
+             } else if (CoreTestSearchEngine.hasJUnit5TestAnnotation(javaProject)) {
+                 result.add(TestKind.JUnit5);
+diff --git a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/searcher/JUnit6TestSearcher.java b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/searcher/JUnit6TestSearcher.java
+index 48aed20..5514662 100644
+--- a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/searcher/JUnit6TestSearcher.java
++++ b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/searcher/JUnit6TestSearcher.java
+@@ -32,6 +32,13 @@ public class JUnit6TestSearcher extends JUnit5TestSearcher {
+ 
+     @Override
+     public String getJdtTestKind() {
+-        return TestKindRegistry.JUNIT6_TEST_KIND_ID;
++        try {
++            return (String) TestKindRegistry.class.getField("JUNIT6_TEST_KIND_ID").get(null);
++        } catch (NoSuchFieldException absent) {
++            // The legacy engine never selects JUnit 6 during discovery.
++            return super.getJdtTestKind();
++        } catch (IllegalAccessException e) {
++            throw new IllegalStateException("Cannot read the JDT JUnit 6 test kind", e);
++        }
+     }
+ }
+diff --git a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/util/TestSearchUtils.java b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/util/TestSearchUtils.java
+index de9b673..70dd418 100644
+--- a/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/util/TestSearchUtils.java
++++ b/java-extension/com.microsoft.java.test.plugin/src/main/java/com/microsoft/java/test/plugin/util/TestSearchUtils.java
+@@ -412,7 +412,10 @@ public class TestSearchUtils {
+             return Collections.emptyList();
+         }
+ 
+-        final CompilationUnit root = (CompilationUnit) parseToDiscoveryAst(unit, true /* fromCache */, monitor);
++        // Lazy Jupiter annotation bindings on a shared AST can be resolved
++        // concurrently by the editor and test explorer. Use a private, body-free
++        // AST for this discovery request, including the preview fallback.
++        final CompilationUnit root = (CompilationUnit) parseToAst(unit, false, monitor, true);
+         if (root == null) {
+             return Collections.emptyList();
+         }
+@@ -739,11 +742,6 @@ public class TestSearchUtils {
+         return parseToAst(unit, fromCache, monitor, false);
+     }
+ 
+-    private static ASTNode parseToDiscoveryAst(final ICompilationUnit unit, final boolean fromCache,
+-            final IProgressMonitor monitor) {
+-        return parseToAst(unit, fromCache, monitor, true);
+-    }
+-
+     private static ASTNode parseToAst(final ICompilationUnit unit, final boolean fromCache,
+             final IProgressMonitor monitor, final boolean forDiscovery) {
+         if (fromCache) {

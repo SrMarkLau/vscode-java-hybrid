@@ -1,0 +1,13 @@
+diff --git a/org.eclipse.jdt.junit.runtime/src/org/eclipse/jdt/internal/junit/runner/FailuresFirstPrioritizer.java b/org.eclipse.jdt.junit.runtime/src/org/eclipse/jdt/internal/junit/runner/FailuresFirstPrioritizer.java
+index 1ca706f9..2f3161e1 100644
+--- a/org.eclipse.jdt.junit.runtime/src/org/eclipse/jdt/internal/junit/runner/FailuresFirstPrioritizer.java
++++ b/org.eclipse.jdt.junit.runtime/src/org/eclipse/jdt/internal/junit/runner/FailuresFirstPrioritizer.java
+@@ -37,7 +37,7 @@ public class FailuresFirstPrioritizer implements ITestPrioritizer {
+ 
+ 	@Override
+ 	public Test prioritize(Test suite) {
+-		doPrioritize(suite, new ArrayList<>());
++		doPrioritize(suite, new ArrayList<Test>());
+ 		return suite;
+ 	}
+ 

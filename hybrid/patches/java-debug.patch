@@ -1,0 +1,322 @@
+diff --git a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/DebugSession.java b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/DebugSession.java
+index c040f5b..c72e27a 100644
+--- a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/DebugSession.java
++++ b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/DebugSession.java
+@@ -63,9 +63,17 @@ public class DebugSession implements IDebugSession {
+         }
+         threadDeathRequest.enable();
+ 
++        if (vm.version().startsWith("1.7.") && vm.canGetBytecodes()) {
++            eventHub.watchJava7Shutdown(vm);
++        }
+         eventHub.start(vm);
+     }
+ 
++    @Override
++    public boolean detachedAtShutdown() {
++        return eventHub.detachedAtShutdown();
++    }
++
+     private boolean mayCreateVirtualThreads() {
+         try {
+             Method method = vm.getClass().getMethod("mayCreateVirtualThreads");
+diff --git a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/EventHub.java b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/EventHub.java
+index 712ed03..5e90b1e 100644
+--- a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/EventHub.java
++++ b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/EventHub.java
+@@ -41,6 +41,15 @@ public class EventHub implements IEventHub {
+ 
+     private Thread workingThread = null;
+     private boolean isClosed = false;
++    private Java7Shutdown shutdown;
++
++    void watchJava7Shutdown(VirtualMachine vm) {
++        shutdown = new Java7Shutdown(vm);
++    }
++
++    boolean detachedAtShutdown() {
++        return shutdown != null && shutdown.detached;
++    }
+ 
+     /**
+      * Starts retrieving events from the event queue of the specified virtual machine.
+@@ -67,11 +76,15 @@ public class EventHub implements IEventHub {
+ 
+                     boolean shouldResume = true;
+                     for (Event event : set) {
+-                        try {
+-                            logger.fine("\nJDI Event: " + event + "\n");
+-                        } catch (VMDisconnectedException e) {
+-                            // do nothing
++                        if (shutdown != null && shutdown.consume(event)) {
++                            if (shutdown.detached) {
++                                shouldResume = false;
++                                break;
++                            }
++                            continue;
+                         }
++                        // Thread event toString() can query a JVM that is already exiting.
++                        logger.fine(() -> "JDI Event: " + event.getClass().getSimpleName());
+                         DebugEvent dbgEvent = new DebugEvent();
+                         dbgEvent.event = event;
+                         dbgEvent.eventSet = set;
+diff --git a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/IDebugSession.java b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/IDebugSession.java
+index afc2283..4735442 100644
+--- a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/IDebugSession.java
++++ b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/IDebugSession.java
+@@ -19,6 +19,10 @@ import com.sun.jdi.VirtualMachine;
+ public interface IDebugSession {
+     void start();
+ 
++    default boolean detachedAtShutdown() {
++        return false;
++    }
++
+     void suspend();
+ 
+     void resume();
+diff --git a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/Java7Shutdown.java b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/Java7Shutdown.java
+new file mode 100644
+index 0000000..af0dbbc
+--- /dev/null
++++ b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/Java7Shutdown.java
+@@ -0,0 +1,106 @@
++/*******************************************************************************
++* Copyright (c) 2026 Java Hybrid contributors.
++* All rights reserved. This program and the accompanying materials
++* are made available under the terms of the Eclipse Public License v1.0
++* which accompanies this distribution, and is available at
++* http://www.eclipse.org/legal/epl-v10.html
++*
++* Contributors:
++*     Microsoft Corporation - initial API and implementation
++*******************************************************************************/
++
++package com.microsoft.java.debug.core;
++
++import java.util.logging.Logger;
++
++import com.sun.jdi.Location;
++import com.sun.jdi.Method;
++import com.sun.jdi.ReferenceType;
++import com.sun.jdi.VMDisconnectedException;
++import com.sun.jdi.VirtualMachine;
++import com.sun.jdi.event.BreakpointEvent;
++import com.sun.jdi.event.ClassPrepareEvent;
++import com.sun.jdi.event.Event;
++import com.sun.jdi.request.BreakpointRequest;
++import com.sun.jdi.request.ClassPrepareRequest;
++import com.sun.jdi.request.EventRequest;
++
++/**
++ * HotSpot 7 can detach JNI while the JDWP command loop is still running.
++ * A suspended VMDeathEvent is already too late for reliable disposal.
++ * Disconnect at the final return of Shutdown.sequence, after shutdown hooks.
++ * Leave other VM implementations on their normal event path.
++ */
++final class Java7Shutdown {
++    private static final String SHUTDOWN = "java.lang.Shutdown";
++    private final VirtualMachine vm;
++    private ClassPrepareRequest prepare;
++    private BreakpointRequest end;
++    volatile boolean detached;
++
++    Java7Shutdown(VirtualMachine vm) {
++        this.vm = vm;
++        try {
++            prepare = vm.eventRequestManager().createClassPrepareRequest();
++            prepare.addClassFilter(SHUTDOWN);
++            prepare.setSuspendPolicy(EventRequest.SUSPEND_ALL);
++            prepare.enable();
++            for (ReferenceType type : vm.classesByName(SHUTDOWN)) {
++                if (type.isPrepared()) {
++                    install(type);
++                }
++            }
++        } catch (RuntimeException e) {
++            fallback(e);
++        }
++    }
++
++    private void install(ReferenceType type) {
++        if (end != null || type.classLoader() != null) {
++            return;
++        }
++        for (Method method : type.methodsByName("sequence", "()V")) {
++            if (!method.isStatic() || method.isNative() || method.isAbstract()) {
++                continue;
++            }
++            byte[] code = method.bytecodes();
++            if (code.length == 0 || (code[code.length - 1] & 0xff) != 0xb1) {
++                continue; // Only instrument a known void return, never an arbitrary offset.
++            }
++            Location location = method.locationOfCodeIndex(code.length - 1);
++            if (location != null) {
++                end = vm.eventRequestManager().createBreakpointRequest(location);
++                end.setSuspendPolicy(EventRequest.SUSPEND_ALL);
++                end.enable();
++            }
++        }
++    }
++
++    boolean consume(Event event) {
++        if (event instanceof ClassPrepareEvent && prepare != null && prepare.equals(event.request())) {
++            try {
++                install(((ClassPrepareEvent) event).referenceType());
++            } catch (RuntimeException e) {
++                fallback(e);
++            }
++            return true;
++        }
++        if (event instanceof BreakpointEvent && end != null && end.equals(event.request())) {
++            detached = true;
++            try {
++                vm.dispose(); // Releases the suspended threads without forcing a process exit.
++            } catch (VMDisconnectedException ignored) {
++                // Already disconnected.
++            } catch (RuntimeException e) {
++                detached = false;
++                fallback(e);
++            }
++            return true;
++        }
++        return false;
++    }
++
++    private static void fallback(RuntimeException e) {
++        Logger.getLogger(Configuration.LOGGER_NAME).fine(() -> "Java 7 shutdown handling unavailable: " + e);
++    }
++}
+diff --git a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/adapter/handler/LaunchRequestHandler.java b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/adapter/handler/LaunchRequestHandler.java
+index e5662f9..ea507fc 100644
+--- a/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/adapter/handler/LaunchRequestHandler.java
++++ b/com.microsoft.java.debug.core/src/main/java/com/microsoft/java/debug/core/adapter/handler/LaunchRequestHandler.java
+@@ -221,7 +221,15 @@ public class LaunchRequestHandler implements IDebugRequestHandler {
+                             // do nothing.
+                         }
+ 
+-                        handleTerminatedEvent(context);
++                        Process target = context.getDebuggeeProcess();
++                        if (debugSession.detachedAtShutdown() && target != null) {
++                            target.onExit().thenAccept(process -> {
++                                context.getProtocolServer().sendEvent(new Events.ExitedEvent(process.exitValue()));
++                                handleTerminatedEvent(context);
++                            });
++                        } else {
++                            handleTerminatedEvent(context);
++                        }
+                     });
+             }
+             return CompletableFuture.completedFuture(res);
+diff --git a/com.microsoft.java.debug.plugin/plugin.xml b/com.microsoft.java.debug.plugin/plugin.xml
+index 69d7683..7fde048 100644
+--- a/com.microsoft.java.debug.plugin/plugin.xml
++++ b/com.microsoft.java.debug.plugin/plugin.xml
+@@ -17,6 +17,7 @@
+             <command id="vscode.java.resolveBuildFiles"/>
+             <command id="vscode.java.isOnClasspath"/>
+             <command id="vscode.java.resolveJavaExecutable"/>
++            <command id="javaHybrid.resolveTestExecutable"/>
+             <command id="vscode.java.fetchPlatformSettings"/>
+             <command id="vscode.java.resolveClassFilters"/>
+             <command id="vscode.java.resolveSourceUri"/>
+diff --git a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JavaDebugDelegateCommandHandler.java b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JavaDebugDelegateCommandHandler.java
+index 9950a07..1f93e32 100644
+--- a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JavaDebugDelegateCommandHandler.java
++++ b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JavaDebugDelegateCommandHandler.java
+@@ -87,6 +87,12 @@ public class JavaDebugDelegateCommandHandler implements IDelegateCommandHandler
+                 return getBuildFiles();
+             case IS_ON_CLASSPATH:
+                 return isOnClasspath(arguments);
++            case "javaHybrid.resolveTestExecutable":
++                if (arguments == null || arguments.isEmpty() || !(arguments.get(0) instanceof String)) {
++                    throw new DebugException("Expected a Java source URI.");
++                }
++                ICompilationUnit unit = JDTUtils.resolveCompilationUnit((String) arguments.get(0));
++                return unit == null ? null : ResolveJavaExecutableHandler.resolveJavaExecutable(unit.getJavaProject());
+             case RESOLVE_JAVA_EXECUTABLE:
+                 return ResolveJavaExecutableHandler.resolveJavaExecutable(arguments);
+             case FETCH_PLATFORM_SETTINGS:
+diff --git a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JdtSourceLookUpProvider.java b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JdtSourceLookUpProvider.java
+index 7574336..6deffb5 100644
+--- a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JdtSourceLookUpProvider.java
++++ b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/JdtSourceLookUpProvider.java
+@@ -502,13 +502,15 @@ public class JdtSourceLookUpProvider implements ISourceLookUpProvider {
+ 
+     private static String readFile(String filePath, IFile resource) {
+         try {
+-            if (resource != null) {
+-                return resource.readString();
+-            }
+-            try (BOMInputStream input = BOMInputStream.builder().setPath(Paths.get(filePath))
++            // IFile.readString is absent in the Java 7 engine. Read through
++            // IFile on both engines so linked resources and project encodings work.
++            String encoding = resource == null ? Charset.defaultCharset().name() : resource.getCharset();
++            try (java.io.InputStream source = resource == null
++                        ? Files.newInputStream(Paths.get(filePath)) : resource.getContents();
++                    BOMInputStream input = BOMInputStream.builder().setInputStream(source)
+                     .setByteOrderMarks(ByteOrderMark.UTF_8, ByteOrderMark.UTF_16LE, ByteOrderMark.UTF_16BE).get();
+                     InputStreamReader reader = new InputStreamReader(input,
+-                            input.hasBOM() ? input.getBOMCharsetName() : Charset.defaultCharset().name())) {
++                            input.hasBOM() ? input.getBOMCharsetName() : encoding)) {
+                 return IOUtils.toString(reader);
+             }
+         } catch (IOException | CoreException e) {
+diff --git a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/ResolveJavaExecutableHandler.java b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/ResolveJavaExecutableHandler.java
+index 362532e..68c6c5e 100644
+--- a/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/ResolveJavaExecutableHandler.java
++++ b/com.microsoft.java.debug.plugin/src/main/java/com/microsoft/java/debug/plugin/internal/ResolveJavaExecutableHandler.java
+@@ -19,7 +19,10 @@ import java.util.logging.Logger;
+ 
+ import org.apache.commons.lang3.StringUtils;
+ import org.eclipse.core.runtime.CoreException;
++import org.eclipse.jdt.core.IClasspathEntry;
+ import org.eclipse.jdt.core.IJavaProject;
++import org.eclipse.jdt.launching.IVMInstall2;
++import org.eclipse.jdt.launching.environments.IExecutionEnvironment;
+ import org.eclipse.jdt.launching.IVMInstall;
+ import org.eclipse.jdt.launching.JavaRuntime;
+ 
+@@ -77,6 +80,27 @@ public class ResolveJavaExecutableHandler {
+         }
+ 
+         IVMInstall vmInstall = JavaRuntime.getVMInstall(javaProject);
++        // m2e can import Java 8 as JavaSE%compact3-1.8. JDT sometimes
++        // resolves this container to a newer JDK despite a JavaSE-1.8 mapping.
++        // Do not replace an explicitly named VM or a valid Java 8 selection.
++        if (!isJava8(vmInstall)) {
++            for (IClasspathEntry entry : javaProject.getRawClasspath()) {
++                if (entry.getEntryKind() != IClasspathEntry.CPE_CONTAINER
++                        || !JavaRuntime.JRE_CONTAINER.equals(entry.getPath().segment(0))) {
++                    continue;
++                }
++                String id = entry.getPath().lastSegment();
++                if (id != null && id.matches("JavaSE[%/]compact[123]-1[.]8")) {
++                    IExecutionEnvironment env = JavaRuntime.getExecutionEnvironmentsManager().getEnvironment("JavaSE-1.8");
++                    IVMInstall mapped = env == null ? null : env.getDefaultVM();
++                    if (isJava8(mapped)) {
++                        vmInstall = mapped;
++                    } else if (isJava8(JavaRuntime.getDefaultVMInstall())) {
++                        vmInstall = JavaRuntime.getDefaultVMInstall();
++                    }
++                }
++            }
++        }
+         if (vmInstall == null || vmInstall.getInstallLocation() == null) {
+             return null;
+         }
+@@ -89,6 +113,14 @@ public class ResolveJavaExecutableHandler {
+         return exe.getAbsolutePath();
+     }
+ 
++    private static boolean isJava8(IVMInstall vm) {
++        if (!(vm instanceof IVMInstall2)) {
++            return false;
++        }
++        String version = ((IVMInstall2) vm).getJavaVersion();
++        return version != null && (version.equals("1.8") || version.startsWith("1.8."));
++    }
++
+     private static File findJavaExecutable(File vmInstallLocation) {
+         boolean isBin = Objects.equals("bin", vmInstallLocation.getName());
+         for (int i = 0; i < javaExecCandidates.length; i++) {
